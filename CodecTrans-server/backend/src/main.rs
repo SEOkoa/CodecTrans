@@ -1340,7 +1340,7 @@ fn walk_videos(
             // .@__thumb is full of mjpeg "thumbnails" that would flood the
             // library as non-video garbage; @eaDir is QNAP metadata).
             let name = e.file_name().to_string_lossy().into_owned();
-            if name.starts_with('.') || name == "@eaDir" || name.starts_with('!') {
+            if name.starts_with('.') || name == "@eaDir" || name == "@Recycle" || name.starts_with('!') {
                 continue;
             }
             walk_videos(&p, root, out, failed, limit);
@@ -9466,11 +9466,30 @@ async fn spawn_mdns(store: &Store, port: u16) {
                 }
                 {
                     let mut s = store.lock().unwrap_or_else(|p| p.into_inner());
-                    for j in s.jobs.values_mut() {
-                        if j.status == "dispatched" && now - j.dispatched_at.unwrap_or(j.created_at) > 600_000 {
-                            j.status = "queued".to_string();
-                            j.node_id = None;
-                            eprintln!("[CodecTrans] job {} stuck dispatched 10m — requeued", j.id);
+                    // Stuck-dispatched recovery: a job a node claimed but never
+                    // started for 10+ min means that node is stuck/dead. The old
+                    // code requeued it with node_id=None, which orphaned it —
+                    // claim_for_node only matches jobs whose node_id equals the
+                    // polling node, so a None job could never be claimed again
+                    // (zombie queued job; two were stuck this way since 11-11).
+                    // Instead drop the job and reset its library entry to pending
+                    // so the normal re-dispatch flow (sweep_redispatch / next
+                    // scan) re-queues it on a healthy node — same recovery
+                    // shape as cancel_job.
+                    let stuck: Vec<(String, Option<String>)> = s
+                        .jobs
+                        .values()
+                        .filter(|j| j.status == "dispatched" && now - j.dispatched_at.unwrap_or(j.created_at) > 600_000)
+                        .map(|j| (j.id.clone(), j.lib_path.clone()))
+                        .collect();
+                    for (jid, lib_path) in &stuck {
+                        if s.jobs.remove(jid).is_some() {
+                            eprintln!("[CodecTrans] job {jid} stuck dispatched 10m — dropped, entry reset to pending for re-dispatch");
+                            if let Some(lp) = lib_path {
+                                if let Some(e) = s.library.get_mut(lp) {
+                                    e.status = "pending".to_string();
+                                }
+                            }
                         }
                     }
                     let pruned = s.prune_terminal(500);
