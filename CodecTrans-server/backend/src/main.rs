@@ -6852,7 +6852,29 @@ async fn library_scan_inner(store: Store, req: ScanReq) -> Response {
                                                     break;
                                                 }
                                                 "error" => {
-                                                    verdict = Some(hd.unwrap_or(false));
+                                                    // The node reports "error" when it COULD NOT verify the file
+                                                    // (source not visible on this node - a lost/stale mount - or a
+                                                    // node-level failure). Per the node's documented semantics this is
+                                                    // NOT evidence of corruption: fall back to the server's own decode
+                                                    // for a definitive verdict. Genuinely corrupt files arrive as "done"
+                                                    // with healthy=false, handled by the "done" arm above. (2026-12-15:
+                                                    // mapping "error" -> false quarantined 583 healthy files whose node
+                                                    // had lost its NFS mounts after a reboot.)
+                                                    if server_health > 0 {
+                                                        let _g = health_sem.acquire_owned().await.expect("health sem");
+                                                        let mut ok = true;
+                                                        for w in &windows {
+                                                            if !decode_window_ok(&srcs, w.seek, w.len, w.timeout_s, w.full_check).await {
+                                                                ok = false;
+                                                                break;
+                                                            }
+                                                        }
+                                                        verdict = Some(ok);
+                                                    } else {
+                                                        // Unverifiable and no server workers: not corruption - leave the
+                                                        // entry pending for a future scan rather than quarantine it.
+                                                        verdict = None;
+                                                    }
                                                     break;
                                                 }
                                                 "cancelled" => {
