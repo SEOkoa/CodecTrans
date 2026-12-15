@@ -50,7 +50,7 @@ RUN set -x; \
     done
 FROM ubuntu:24.04
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ffmpeg ca-certificates curl \
+    && apt-get install -y --no-install-recommends ffmpeg ca-certificates curl redis-server \
     && rm -rf /var/lib/apt/lists/*
 # Bundled driver userland for the GPU health decode (see stage above).
 COPY --from=nvidia-userland /opt/nvidia-userland /opt/nvidia-userland
@@ -58,9 +58,16 @@ WORKDIR /opt/ct
 COPY --from=build /src/target/release/CodecTrans /opt/ct/CodecTrans
 # built React app — the container serves it; CT_BASE stays a pure data dir
 COPY CodecTrans-server/frontend/dist /opt/ct/frontend/dist
+# Embedded-services entrypoint: the redis node-registry/job-map store and the
+# retention cleaner were separate containers (codectrans-redis, codectrans-
+# cleanup) until 2026-12-15; they are folded in here so the whole stack is
+# just server + node. See docker/server-entrypoint.sh.
+COPY docker/server-entrypoint.sh /opt/ct/server-entrypoint.sh
+RUN chmod +x /opt/ct/server-entrypoint.sh
 ENV CT_BASE=/data \
     CT_FRONTEND=/opt/ct/frontend/dist \
-    CT_PORT=8400
+    CT_PORT=8400 \
+    CT_REDIS=redis://127.0.0.1:6380
 VOLUME ["/data"]
 EXPOSE 8400
-ENTRYPOINT ["/opt/ct/CodecTrans"]
+ENTRYPOINT ["/opt/ct/server-entrypoint.sh"]

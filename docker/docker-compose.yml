@@ -1,4 +1,8 @@
-# CodecTrans — server + node + Redis on one box (e.g. a QNAP NAS).
+# CodecTrans — server + node on one box (e.g. a QNAP NAS).
+# Redis (node registry / job map) + retention cleanup are EMBEDDED in the
+# server image since 2026-12-15 (docker/server-entrypoint.sh) — there is no
+# separate redis container; the server's redis listens on 127.0.0.1:6380
+# inside the container and its data lives under the server /data volume.
 #
 #   docker compose up -d
 #
@@ -32,18 +36,6 @@
 #      the default images run as-is (verify with `uname -m` on the QNAP).
 
 services:
-  redis:
-    image: redis:7-alpine
-    command: ["redis-server", "--appendonly", "yes"]
-    volumes:
-      - redis-data:/data
-    restart: unless-stopped
-    healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
-      interval: 5s
-      timeout: 3s
-      retries: 12
-
   server:
     # images are published to Docker Hub (public — no auth on the NAS):
     image: docker.io/seokoa/codectrans-server:latest
@@ -53,7 +45,7 @@ services:
     #   dockerfile: docker/server.Dockerfile
     environment:
       CT_PORT: "8400"
-      CT_REDIS: redis://redis:6379
+      CT_REDIS: redis://127.0.0.1:6380
       CT_BASE: /data
       CT_FRONTEND: /opt/ct/frontend/dist
       # finished files stream back from nodes — raise for big 4K masters
@@ -68,9 +60,6 @@ services:
       # ─────────────────────────────────────────────────────────────────────
     ports:
       - "8400:8400"
-    depends_on:
-      redis:
-        condition: service_healthy
     restart: unless-stopped
 
   node:
@@ -97,6 +86,5 @@ services:
     restart: unless-stopped
 
 volumes:
-  redis-data:
   server-data:
   node-work:

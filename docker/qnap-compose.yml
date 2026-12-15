@@ -5,7 +5,11 @@ version: '3.8'
 # Compose spec의 top-level name: 프로젝트 이름 지정.
 name: codec-trans
 
-# CodecTrans (server + node + redis) — QNAP 3050 구성
+# CodecTrans (server + node) — QNAP 3050 구성
+# 2026-12-15: redis와 정리(cleanup)는 서버 이미지에 내장되었다
+# (docker/server-entrypoint.sh) — 별 컨테이너 없이 server + node 2개만 뜬다.
+# 내장 redis는 컨테이너 안 127.0.0.1:6380에서 대기하고, AOF는 /data/redis에
+# 영속화된다 (기존 redis-data/ 디렉터리는 더 이상 쓰이지 않음).
 #
 #   docker compose -f qnap-compose.yml up -d
 #   → http://<nas-ip>:8400
@@ -25,23 +29,9 @@ name: codec-trans
 # (멀티 GB 루프백 업로드 없음).
 
 services:
-  # Redis (노드 레지스트리/설정 저장)
-  codectrans-redis:
-    container_name: codectrans-redis
-    image: redis:7-alpine
-    command: ["redis-server", "--appendonly", "yes", "--port", "6380"]
-    network_mode: host
-    restart: unless-stopped
-    volumes:
-      # AOF 영속화 (기존 컨테이너의 anonymous volume에서 이관)
-      - /share/Container/codectrans/redis-data:/data
-    healthcheck:
-      test: ["CMD", "redis-cli", "-p", "6380", "ping"]
-      interval: 5s
-      timeout: 3s
-      retries: 12
-
   # CodecTrans 서버 (웹 UI 8400 + 스케줄/카탈로그 + 스캔 헬스체크 GPU 디코드)
+  # 내장 redis(노드 레지스트리/잡 매핑, 127.0.0.1:6380)와 시간당 정리 루프를
+  # 함께 실행한다 — 별도 redis/cleanup 컨테이너 불필요.
   codectrans-server:
     container_name: codectrans-server
     image: docker.io/seokoa/codectrans-server:latest
@@ -78,10 +68,6 @@ services:
       - /share/YourVolume2:/media/Volume2  # adjust to your share names
       - /share/YourVolume3:/media/Volume3  # adjust to your share names
       # ────────────────────────────────────────────────────────
-    depends_on:
-      codectrans-redis:
-        condition: service_healthy
-
   # CodecTrans 노드 (RTX 3050 NVENC 인코딩)
   codectrans-node:
     container_name: codectrans-node
