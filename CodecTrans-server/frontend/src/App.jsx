@@ -539,7 +539,7 @@ export default function App() {
   const pickLib = sel => {
     setLibSel(sel);
     setLibFilter(null);
-    setLibRowsN(300);
+    setLibPage(0);
   };
   const [libSort, setLibSort] = useState({
     key: "name",
@@ -572,7 +572,6 @@ export default function App() {
     api.library(true).then(l => {
       if (!l) return;
       setLibrary(l);
-      if (l.root) setLibRoot(l.root);
     }).catch(() => {});
     api.settingsGet().then(s => {
       setFailDirDraft(s.failDir ?? "");
@@ -1271,7 +1270,6 @@ export default function App() {
       const l = await api.library(true); // force: the catalog just changed
       if (l) {
         setLibrary(l);
-        if (l.root) setLibRoot(l.root);
       }
       if (libSel !== "all" && libSel !== "skipped" && libSel !== "notvideo" && !next.some(f => f.id === libSel)) setLibSel("all");
       flashFolder(t("\uD3F4\uB354 \uC800\uC7A5\uB428 \u2713"));
