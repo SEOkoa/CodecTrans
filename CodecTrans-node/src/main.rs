@@ -312,6 +312,15 @@ async fn health_window_ok(path: &str, seek: f64, len: f64, timeout_s: u64, full_
             || l.contains("mmco: unref long failure")
             || l.contains("estimating timebase from")
             || l.contains("dts is unset in packet")
+            // AAC audio-decoder quirks in chat-app captures (LINE / kakaotalk /
+            // mobizen): the decode exits 0 and the video stream is fine, but the
+            // audio stream trips these lines. Without whitelisting them the health
+            // check false-quarantined healthy captures. Keep in sync with the
+            // server decode_stderr_real (which already carries these two).
+            || l.contains("Input buffer exhausted before END element")
+            || l.contains("Error submitting packet to decoder")
+            // ffmpeg rate-limit counter after a repeated line; the real message is always emitted on its own line, so filtering this never masks a genuine error
+            || l.contains("Last message repeated")
     };
     let judge = |o: &std::process::Output| -> (bool, String) {
         let err = String::from_utf8_lossy(&o.stderr);
@@ -1537,7 +1546,15 @@ async fn nvenc_av1_fmt_guard(encoder: &str, path: &str) -> Vec<String> {
     .await
     .map(|s| s.trim().lines().next().unwrap_or("").to_string())
     .unwrap_or_default();
-    let ok_420 = matches!(pf.as_str(), "yuv420p" | "nv12" | "p010le" | "yuv420p10le" | "" | "N/A");
+    // yuvj420p is full-range (JPEG-range) 4:2:0 — still 4:2:0, so av1_nvenc
+    // accepts it and NO format guard is needed. Leaving it out made every
+    // full-range source take the `-vf format=nv12` path, and a software format
+    // filter on CUDA (-hwaccel_output_format cuda) frames fails with
+    // "Function not implemented" (ENOSYS). Observed on 3 files 2026-12-16.
+    let ok_420 = matches!(
+        pf.as_str(),
+        "yuv420p" | "yuvj420p" | "nv12" | "p010le" | "yuv420p10le" | "" | "N/A"
+    );
     if ok_420 {
         Vec::new()
     } else {

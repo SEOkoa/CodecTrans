@@ -101,3 +101,86 @@ file library, 5-minute auto-scan, multi-node).
 8. unbounded per-file shell execution in scans
 9. health-depth from ALL graphs ("all" amplification)
 10. O(n) job-map clones in dispatch/queue-cap paths
+
+---
+
+## 2026-12-16 — health-check quarantine, scan monitor, encode fixes
+
+Root-caused from the 26E scan run (7,945-entry library; 101 healthy files false-
+quarantined). All four FIXED in source and release-built; **DEPLOYED to QNAP
+2026-12-16** (server: 4fix + instrumentation + container-check removal;
+node: whitelist sync + yuvj420p), verified by node re-registration and
+the 26E rescan outcome (5 damaged files quarantined with moov proof
+instead of the old notvideo relabel). Server = `CodecTrans-server/backend/src/main.rs`,
+node = `CodecTrans-node/src/main.rs`.
+
+21. **Health check quarantined healthy chat-app captures** (HIGH) —
+    `decode_stderr_real` (~2723) whitelisted only h264 decoder messages, so the
+    AAC quirks `[aac] Input buffer exhausted before END element found` and
+    `[aist] Error submitting packet to decoder` (decode exit=0, video stream
+    fine) failed the health check → `move_to_fail_folder("source health check
+    failed")` moved 101 good LINE/kakaotalk/mobizen captures to the fail dir.
+    Fix: whitelist both AAC messages as benign. **(server, FIXED)**
+
+22. **TASK_PHASES leaked on the probe reuse + starved paths** (MEDIUM) —
+    `phase_set(pstr, "stat")` runs for every scan task, but only the re-probe
+    path builds a `ProbeInflightGuard`; the reuse path returns without one, so
+    the entry lingered forever (watchdog reported `pending(5561) stat` long
+    after the scan finished — monitoring-only, work was done).
+    Fix: build the guard at task start so every path clears its entry.
+    **(server, FIXED)**
+
+23. **node_result returned silent HTTP 500 on failure paths** (MEDIUM) —
+    create-temp failure and torn-upload (0-byte) returned 500 with no
+    server-side log, so the one real upload failure couldn't be root-caused.
+    Fix: eprintln on both paths (node id + tmp path + error). **(server, FIXED — 4fix deploy 2026-12-16)**
+    Follow-up (instr deploy 2026-12-16): the two REMAINING silent 500 paths are
+    now instrumented too — the outputs-dir staging rename (`[node_result]
+    staging rename FAILED …`) and the PostOp::Replace failure (`[node_result]
+    REPLACE FAILED …: r0= r1= dest= src= size= job=`). The 2026-12-16 ghost-entry
+    500s (8 jobs, HTTP 500, node discarded the response body) happened BEFORE
+    this instrumentation, so their exact server-side cause is still unknown —
+    if it recurs, the server log will now name it.
+    **(server, FIXED)**
+
+24. **av1_nvenc rejected full-range (yuvj420p) sources with "Function not
+    implemented"** (HIGH) — the `ok_420` guard-list omitted `yuvj420p`, so every
+    full-range source took the `-vf format=nv12` path; a software format filter
+    on CUDA (`-hwaccel_output_format cuda`) frames fails with ENOSYS. 3/3 failed
+    encodes were yuvj420p.
+    Fix: add `yuvj420p` to `ok_420` (it is 4:2:0, needs no guard).
+    **(node, FIXED)**
+
+25. **Ghost catalog entry caused an infinite re-dispatch loop** (HIGH, ops) —
+    one catalog entry (393,192,474 B, "…pullback….mp4") had NO file on disk in
+    any location (source folder, failDir, Mac original, NFS view, rsync staging
+    — it never entered the 26E pipeline; the entry is stale catalog data). Every
+    autoScan re-dispatched it; a node claimed it, "encoded" 31–32 s, uploaded,
+    got HTTP 500 → 8+ error jobs, requeueLimit=2 did not stop it.
+    Action taken: parked via `POST /api/library/batch {action:"skip"}` (user
+    approved) — status=skipped, scans no longer re-dispatch it. Open questions:
+    (a) why the node-side claim+encode succeeded for a vanished source;
+    (b) why requeueLimit=2 did not cap the retries. The item-23 instrumentation
+    is the diagnostic hook for (a) if it recurs.
+    **(ops — parked; code questions open)**
+
+26. **Quarantine re-analysis: 1,974/1,987 quarantined files are playable** (HIGH,
+    ops) — after the whitelist deploys, re-analyzed every file under
+    /media/Koa_E/error (2026-12-17, Mac NFS mount; ffprobe readability + 5 s
+    front decode `ffmpeg -v error -nostdin -i <f> -t 5 -f null -`, 6 workers):
+    1,974 pass both = over-quarantined, accumulated BEFORE the item-21 fix;
+    13 genuinely damaged, ALL `moov atom not found` (26E×5 = the notvideo set
+    verified 2026-12-16; Koa_Drive×3; @Recycle duplicate copies×5;
+    261015 백업×1). Playable set: 31.1 GB, median 4.1 MB, codecs
+    h264×1773 / hevc×87 / vp9×69 / av1×37; zero in @Recycle; all carry
+    originalPath; 30-sample conflict check found 0 occupied original paths.
+    Action taken: analysis complete (results /tmp/ct_reanalysis.jsonl on the
+    Mac); batch restore of the 1,974 (canary first) PENDING user approval —
+    POST /api/failures/restore re-arms catalog entries for the next scan.
+    Open questions: (a) restored files must survive the node's RANDOM-window
+    health check — only the front 5 s is proven here; the canary batch
+    answers this empirically (api.md: whitelist must reach the decode side);
+    (b) post-restore+rescan entries may land status=skipped (auto-skip trap,
+    references/api.md) instead of re-queuing for transcode; (c) the 13 moov
+    files — MP4 atom recoverability triage (references/classification-triage.md).
+    **(ops — analysis done; restore pending approval)**

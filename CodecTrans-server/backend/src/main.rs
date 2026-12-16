@@ -2504,12 +2504,18 @@ fn health_windows_for(duration: Option<f64>, depths: &[(String, u32)], path: &st
                     // Random window inside the remainder — re-seeded per
                     // scan, so different spots get spot-checked over time.
                     let span = (d - 2.0 * win) as u64;
-                    let now = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map(|d| d.as_nanos() as u64)
-                        .unwrap_or(0);
-                    let start = (fnv1a(path) ^ now) % span;
-                    windows.push((start as f64 + win, win));
+                    if span > 0 {
+                        let now = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_nanos() as u64)
+                            .unwrap_or(0);
+                        let start = (fnv1a(path) ^ now) % span;
+                        windows.push((start as f64 + win, win));
+                    } else {
+                        // Remainder under 1s truncates span to 0, so a random
+                        // spot would be a % 0 panic. Cover the tail instead.
+                        windows.push((d - win, win));
+                    }
                 } else if known && d > win {
                     // Too short for front + separate window — one tail
                     // window covers the rest of the file.
@@ -2729,6 +2735,14 @@ fn decode_stderr_real(err: &str, exit_ok: bool) -> (bool, String) {
             || l.contains("mmco: unref long failure")
             || l.contains("estimating timebase from")
             || l.contains("dts is unset in packet")
+            // AAC audio-decoder quirks in chat-app captures (LINE / kakaotalk /
+            // mobizen): the decode exits 0 and the video stream is fine, but the
+            // audio stream trips these. Without whitelisting them the health
+            // check quarantined 101 healthy files on 2026-12-16.
+            || l.contains("Input buffer exhausted before END element")
+            || l.contains("Error submitting packet to decoder")
+            // ffmpeg rate-limit counter after a repeated line; the real message is always emitted on its own line, so filtering this never masks a genuine error
+            || l.contains("Last message repeated")
     };
     let filtered: String = err
         .lines()
@@ -6170,6 +6184,11 @@ async fn library_scan_inner(store: Store, req: ScanReq) -> Response {
         handles.push(tokio::spawn(async move {
             PROBE_TASKS_STARTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             phase_set(&pstr, "stat");
+            // Guard the TASK_PHASES entry for the WHOLE task: the reuse and
+            // starved paths return without building their own guard, so the
+            // "stat" entry used to linger forever (watchdog showed pending(5561)
+            // stat long after the scan finished).
+            let _pf = ProbeInflightGuard(pstr.clone());
             // Size check FIRST, outside the probe permit. The permit guards
             // the scarce resource (ffprobe + GPU decode); holding it while
             // stat-ing is what starved the semaphore on big rescans
@@ -6264,10 +6283,13 @@ async fn library_scan_inner(store: Store, req: ScanReq) -> Response {
             // metadata — only a total read failure yields nothing. Marking
             // it keeps the entry pending (re-probed next scan) instead of
             // permanently labelling it notvideo.
+            // NB: do NOT also require info.container.is_none() -- the reuse
+            // path re-feeds the extension-fallback container (Some(mp4)),
+            // so a damaged file with a cached container would otherwise
+            // stay probe_failed=false and be relabelled notvideo forever.
             let probe_failed = info.video_codec.is_none()
                 && info.audio_codec.is_none()
-                && info.duration.is_none()
-                && info.container.is_none();
+                && info.duration.is_none();
             let mut e = LibraryEntry {
                 path: rel.to_string_lossy().to_string(),
                 name: full
@@ -8430,7 +8452,10 @@ async fn node_result(State(store): State<Store>, UrlPath(id): UrlPath<String>, m
             "file" => {
                 let mut file = match tokio::fs::File::create(&tmp_path).await {
                     Ok(f) => f,
-                    Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": format!("create temp: {e}")}))).into_response(),
+                    Err(e) => {
+                        eprintln!("[node_result] create temp failed (node {id}, tmp {}): {e}", tmp_path.display());
+                        return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": format!("create temp: {e}")}))).into_response();
+                    },
                 };
                 let mut ok = true;
                 let mut stream = field;
@@ -8460,6 +8485,7 @@ async fn node_result(State(store): State<Store>, UrlPath(id): UrlPath<String>, m
                 // 0-byte output: it would be "moved next to the source" and
                 // marked done with a corrupt artifact.
                 if tmp_size == 0 {
+                    eprintln!("[node_result] torn upload: node {id} delivered a 0-byte file (tmp {})", tmp_path.display());
                     let _ = std::fs::remove_file(&tmp_path);
                     return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": "uploaded file is empty (torn upload)" }))).into_response();
                 }
@@ -8512,6 +8538,7 @@ async fn node_result(State(store): State<Store>, UrlPath(id): UrlPath<String>, m
     }
     let path = outputs_dir().join(&out_name);
     if let Err(e) = std::fs::rename(&tmp_path, &path) {
+        eprintln!("[node_result] staging rename FAILED {out_name}: {e} (tmp {} -> {})", tmp_path.display(), path.display());
         let _ = std::fs::remove_file(&tmp_path);
         return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": format!("write {e}") }))).into_response();
     }
@@ -8776,6 +8803,7 @@ async fn finish_lib_job(store: &Store, job_id: String, out_name: String, size: u
                     true
                 };
                 if !r1 || wait_file_size(&src, size).await != size {
+                    eprintln!("[node_result] REPLACE FAILED {src_name}: r0={r0} r1={r1} dest={} src={} size={size} job={job_id}", dest.display(), src.display());
                     // The original may already be gone — best
                     // effort: restore it from the finished file
                     // (same content, at least the path exists).
