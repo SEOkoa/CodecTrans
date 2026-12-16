@@ -184,3 +184,29 @@ node = `CodecTrans-node/src/main.rs`.
     references/api.md) instead of re-queuing for transcode; (c) the 13 moov
     files — MP4 atom recoverability triage (references/classification-triage.md).
     **(ops — analysis done; restore pending approval)**
+
+27. **Canary re-quarantine triage + health-whitelist completion** (HIGH,
+    code-fixed, redeploy pending) — the 10-file canary restore (item 26) was
+    verified 2026-12-17: 6 Koa_Drive files passed health and landed
+    status=skipped (auto-skip trap); 1 (노예녀 (5).mp4) passed, queued and
+    transcoded end-to-end (hevc_videotoolbox on Mac Studio) — full pipeline
+    confirmed working on a restored file; 3 re-quarantined. Node/server health
+    verdict = exit 0 AND zero non-benign stderr lines. Triage of the 3:
+    LINE_MOVIE_1537024908133.mp4 = GENUINE mid-file h264 corruption (Invalid
+    NAL unit size, rc=69 at random windows) — correctly quarantined, keep;
+    계단녀 3분할 편집1.avi and the 이딩뮤직 \300\314….mp4 = FALSE POSITIVES —
+    rc=0 at every window (decode completed) but tripping benign lines the
+    whitelist did not yet carry. Root cause: incomplete whitelist. Added 6 lines
+    to BOTH the node health_window_ok and the server decode_stderr_real (kept in
+    sync per the parallel-verdict rule): h264 mid-GOP seek artifacts `reference
+    picture missing` / `Missing reference picture` (same family as the already
+    listed `co located POCs unavailable`); AAC channel-config quirks `channel
+    element` / `ms_present` / `scalefactor bands` (same chat-capture family as
+    the existing AAC lines); mp3 `Header missing`. Deliberately NOT whitelisted:
+    `Invalid NAL unit size` / `missing picture in access unit` (genuine
+    corruption — keeps LINE_MOVIE quarantined). cargo check clean on node+server.
+    Open questions: (a) the QNAP node/server images still hold the old binary —
+    hot-swap is ephemeral, image rebuild pending; (b) the 1,964-file batch may
+    still trip benign lines not observed in the 10-file canary — iterate on any
+    new re-quarantine; (c) restored entries may land status=skipped (auto-skip)
+    rather than re-queuing. **(code fixed; redeploy + re-verify in progress)**
