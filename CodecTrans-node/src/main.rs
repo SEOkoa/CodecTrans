@@ -236,7 +236,7 @@ fn mount_prefixes() -> Vec<String> {
 /// lines (benign seek/dts artifacts filtered — the SAME list the server
 /// uses, so verdicts match). A timeout is not proof of corruption: retry
 /// once at 3x before declaring the source broken.
-async fn health_window_ok(path: &str, seek: f64, len: f64, timeout_s: u64, full_check: bool) -> bool {
+async fn health_window_ok(path: &str, seek: f64, len: f64, timeout_s: u64, full_check: bool) -> Option<bool> {
     let cuda = nvidia_libdir();
     let build = || {
         let mut c = tokio::process::Command::new("ffmpeg");
@@ -336,11 +336,16 @@ async fn health_window_ok(path: &str, seek: f64, len: f64, timeout_s: u64, full_
             || l.contains("scalefactor bands")
             // mp3 frame-header gaps at seek points (exit-0): decodable.
             || l.contains("Header missing")
+            // AAC band-type quirk in captured streams (exit-0): decodable.
+            || l.contains("invalid band type")
     };
     let judge = |o: &std::process::Output| -> (bool, String) {
         let err = String::from_utf8_lossy(&o.stderr);
         let filtered: String = err.lines().filter(|l| !benign(l)).collect::<Vec<_>>().join("\n");
-        (o.status.success() && filtered.trim().is_empty(), filtered)
+        // exit-code-based verdict (2026-12-17): exit 0 = healthy, exit != 0 = corrupt.
+        // Non-benign stderr on an exit-0 file is a version-dependent decoder warning,
+        // not corruption — kept in `filtered` for logging only.
+        (o.status.success(), filtered)
     };
     match run_once(&build, timeout_s).await {
         Ok(o) => {
@@ -351,7 +356,7 @@ async fn health_window_ok(path: &str, seek: f64, len: f64, timeout_s: u64, full_
                     real.lines().take(3).collect::<Vec<_>>().join(" | ")
                 );
             }
-            ok
+            Some(ok)
         }
         Err(()) => {
             eprintln!(
@@ -367,11 +372,14 @@ async fn health_window_ok(path: &str, seek: f64, len: f64, timeout_s: u64, full_
                             real.lines().take(3).collect::<Vec<_>>().join(" | ")
                         );
                     }
-                    ok
+                    Some(ok)
                 }
                 Err(()) => {
-                    eprintln!("[node] health decode RETRY TIMEOUT — source marked broken");
-                    false
+                    // Could not verify on this node (decode timed out even at 3x).
+                    // None => run_health_job reports "error" => server falls back to
+                    // its own workers — a timeout is NOT proof of corruption.
+                    eprintln!("[node] health decode RETRY TIMEOUT — cannot verify on this node");
+                    None
                 }
             }
         }
@@ -443,29 +451,57 @@ async fn run_health_job(
         local
     );
     health_report(&client, &server, &node_id, &job.id, "running", None, 0.02, None).await;
-    let mut healthy = true;
+    // Some(true)=healthy, Some(false)=corrupt, None=could not verify (timeout).
+    let mut verdict: Option<bool> = Some(true);
     for (i, w) in windows.iter().enumerate() {
-        if !health_window_ok(&local, w.seek, w.len, w.timeout_s, w.full_check).await {
-            healthy = false;
-            break;
+        match health_window_ok(&local, w.seek, w.len, w.timeout_s, w.full_check).await {
+            None => {
+                verdict = None;
+                break;
+            }
+            Some(false) => {
+                verdict = Some(false);
+                break;
+            }
+            Some(true) => {
+                let p = 0.02 + 0.98 * ((i + 1) as f64 / windows.len() as f64);
+                health_report(&client, &server, &node_id, &job.id, "running", None, p, None).await;
+            }
         }
-        let p = 0.02 + 0.98 * ((i + 1) as f64 / windows.len() as f64);
-        health_report(&client, &server, &node_id, &job.id, "running", None, p, None).await;
     }
-    if healthy {
-        health_report(&client, &server, &node_id, &job.id, "done", Some(true), 1.0, None).await;
-    } else {
-        health_report(
-            &client,
-            &server,
-            &node_id,
-            &job.id,
-            "done",
-            Some(false),
-            1.0,
-            Some("source decode failed a window".into()),
-        )
-        .await;
+    match verdict {
+        Some(true) => {
+            health_report(&client, &server, &node_id, &job.id, "done", Some(true), 1.0, None).await;
+        }
+        Some(false) => {
+            health_report(
+                &client,
+                &server,
+                &node_id,
+                &job.id,
+                "done",
+                Some(false),
+                1.0,
+                Some("source decode failed a window".into()),
+            )
+            .await;
+        }
+        None => {
+            // Node could not verify (decode timeout) — report "error" so the
+            // server falls back to its own workers instead of treating the
+            // timeout as corruption.
+            health_report(
+                &client,
+                &server,
+                &node_id,
+                &job.id,
+                "error",
+                None,
+                0.5,
+                Some("node could not verify (decode timeout); server falls back".into()),
+            )
+            .await;
+        }
     }
 }
 fn now_ms() -> i64 {

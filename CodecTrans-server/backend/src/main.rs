@@ -2758,13 +2758,27 @@ fn decode_stderr_real(err: &str, exit_ok: bool) -> (bool, String) {
             || l.contains("scalefactor bands")
             // mp3 frame-header gaps at seek points (exit-0): decodable.
             || l.contains("Header missing")
+            // AAC band-type quirk in captured streams (exit-0): decodable.
+            || l.contains("invalid band type")
+            // h264 slice-header error after a mid-file random-access seek
+            // (health windows seek mid-GOP; the decoder resyncs on the next
+            // keyframe). exit=0 proves the decode completed — same seek-artifact
+            // family as "reference picture missing" above. Observed 2026-12-17:
+            // server ffmpeg 6.1.1 emitted this x3 (exit=0) on a file that
+            // ffmpeg 9.0.2 on the node decodes cleanly -> version-dependent
+            // false quarantine (the "deong" music-video canary).
+            || l.contains("decode_slice_header error")
     };
     let filtered: String = err
         .lines()
         .filter(|l| !is_benign(l))
         .collect::<Vec<_>>()
         .join("\n");
-    (exit_ok && filtered.trim().is_empty(), filtered)
+    // exit-code-based verdict (2026-12-17): exit 0 = healthy, exit != 0 = corrupt.
+    // Non-benign stderr on an exit-0 file is a version-dependent decoder warning
+    // (server ffmpeg 6.1.1 emits "TNS filter order"/"decode_slice_header" where the
+    // nodes' ffmpeg 9.0.2 stays silent) — not corruption. `filtered` stays for logging.
+    (exit_ok, filtered)
 }
 
 /// Legacy `blocks` → linear graph: start → c1 →a1; c1(false) → c2 →a2; …
@@ -7173,8 +7187,23 @@ async fn library_scan_inner(store: Store, req: ScanReq) -> Response {
         entries.iter().enumerate().map(|(i, e)| (e.key(), i)).collect();
     let mut queued: Vec<String> = Vec::new();
     let mut skipped: Vec<String> = Vec::new();
+    // A single wedged task (e.g. a server-fallback decode parked on
+    // uninterruptible I/O, or a health-semaphore permit held by a stuck
+    // task) must not block the whole scan forever: the scan holds SCAN_LOCK,
+    // so a wedged collect blocks every later scan — the auto-rescan tick
+    // included. Bound each task; on timeout or panic abandon it (the task
+    // keeps running detached) and let the scan finish. 2026-12-17: a wedged
+    // task held a 7428-file scan in phase=health for hours.
+    const SCAN_TASK_TIMEOUT_SECS: u64 = 1800;
+    let mut abandoned = 0usize;
     for h in handles {
-        if let Ok((key, outcome, updated)) = h.await {
+        let task_res = tokio::time::timeout(
+            std::time::Duration::from_secs(SCAN_TASK_TIMEOUT_SECS),
+            h,
+        )
+        .await;
+        match task_res {
+            Ok(Ok((key, outcome, updated))) => {
             let mark = outcome.unwrap_or_default();
             if let Some(&idx) = entry_idx.get(&key) {
                 if let Some(e3) = updated {
@@ -7208,7 +7237,18 @@ async fn library_scan_inner(store: Store, req: ScanReq) -> Response {
                 "skip" => skipped.push(key),
                 _ => {}
             }
+            }
+            Ok(Err(join_err)) => {
+                eprintln!("[scan] file task panicked: {join_err:?} — scan continues");
+            }
+            Err(_) => {
+                abandoned += 1;
+                eprintln!("[scan] file task exceeded {}s — abandoned so the scan can finish", SCAN_TASK_TIMEOUT_SECS);
+            }
         }
+    }
+    if abandoned > 0 {
+        eprintln!("[scan] collect finished with {abandoned} abandoned (wedged) task(s)");
     }
     let all = {
         let mut v = entries.clone();

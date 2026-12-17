@@ -210,3 +210,45 @@ node = `CodecTrans-node/src/main.rs`.
     still trip benign lines not observed in the 10-file canary — iterate on any
     new re-quarantine; (c) restored entries may land status=skipped (auto-skip)
     rather than re-queuing. **(code fixed; redeploy + re-verify in progress)**
+28. **Health verdict switched to exit-code; node timeout reclassified as
+    "unverifiable"; bulk restore of 1,964 playable files executed** (HIGH,
+    code-fixed, deployed, done) — the whitelist approach (item 27) proved
+    structurally unfixable: every clean re-verify tripped a NEW benign stderr
+    line while the decode still exited 0 (이딩 reached `TNS filter order 15 is
+    greater than maximum 12` at window 339+15 with exit=Some(0)). User approved
+    switching the verdict basis to the process exit code alone. Changes applied
+    to all three source trees (cargo check clean on each):
+    (a) server `decode_stderr_real` return changed from
+    `(exit_ok && filtered.trim().is_empty(), filtered)` to `(exit_ok, filtered)`
+    — benign stderr no longer fails a health window; `is_benign` also gained
+    `decode_slice_header error` (Fix C);
+    (b) node `health_window_ok` now returns `Option<bool>`: OK→Some(true/false),
+    TIMEOUT/RETRY-TIMEOUT→`None` (previously collapsed to `false`), and
+    `run_health_job` reports a `None` verdict as status `"error"` ("node could
+    not verify (decode timeout); server falls back") instead of marking the
+    source broken — a node-side timeout is now "unverifiable", not "corrupt"
+    (Fix 2), so the server re-checks via its own fallback;
+    (c) the server scan-task collection loop is wrapped in
+    `tokio::time::timeout(SCAN_TASK_TIMEOUT_SECS = 1800, h)` with an `abandoned`
+    counter, so a single wedged probe task can no longer stall the whole scan
+    (Fix A). Deployed 2026-12-17 — server binary md5 d41575fc… (delta image
+    b8a828de7f5a, container healthy), QNAP node 4a63c286… (delta 2ac58c149560),
+    Mac node 77f286c5… (launchd kickstart, re-registered). Clean re-verify #4 on
+    the 26E canary: 이딩 + 계단녀 (both FALSE POSITIVES, rc=0 at every window)
+    PASSED health and were queued; LINE_MOVIE_1537024908133 (GENUINE mid-file
+    h264 corruption) stayed quarantined — the server fallback hit
+    TIMEOUT(30s)→RETRY(90s) at window 22.794+1.794 and marked it broken, the
+    correct outcome for a damaged source. Gate PASSED → bulk restore run:
+    1,964/1,964 playable files (item-26 set minus the 10 canaries) restored via
+    POST /api/failures/restore — 1,963 returned HTTP 200 and 1 client-side
+    timeout whose server-side move completed (failures 1,981→17 confirms the
+    count). The 17 left behind are intentional: the moov-atom damaged set,
+    LINE_MOVIE (genuine corruption), and 3 files quarantined mid-session
+    (Facial_2.webm, 12.webm, undefined_-_Imgur.mp4). Open: (a) the re-verify #4
+    26E scan still reports active=true (health 3/3 done, collection phase) hours
+    after start — Fix A should abandon a wedged handle at 1800 s; if the
+    restored files do not re-register on the next scan, restart the server
+    container to clear the stale scan/lock; (b) restored entries may land
+    status=skipped (auto-skip trap, references/api.md) rather than re-queuing
+    for transcode. **(code fixed, deployed, bulk restore done; rescan
+    re-registration to confirm)**
