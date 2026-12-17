@@ -5864,7 +5864,25 @@ async fn library_scan(
         "[scan] POST /api/library/scan from {} — root={:?} folderId={:?}",
         remote, req.root, req.folder_id
     );
-    library_scan_inner(store, req).await
+    // Detach the scan into its own task: hyper drops this handler future
+    // when the client disconnects, and an inline `.await` would kill the
+    // scan mid-collect, freezing SCAN_STATE at active=true/phase=index and
+    // blocking every later auto-scan (2026-12-17: a curl-triggered scan
+    // with --max-time 8 wedged exactly this way). The spawned task runs to
+    // completion regardless — a still-connected client gets the full result,
+    // a disconnected one can poll GET /api/library/scan/progress.
+    let scan = tokio::spawn(library_scan_inner(store, req));
+    match scan.await {
+        Ok(resp) => resp,
+        Err(join_err) => {
+            eprintln!("[scan] scan task failed: {join_err}");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": format!("scan task failed: {join_err}") })),
+            )
+                .into_response()
+        }
+    }
 }
 
 /// Phase-1 commit — runs INSIDE each probe task the moment that file's
@@ -6266,7 +6284,7 @@ async fn library_scan_inner(store: Store, req: ScanReq) -> Response {
                 None => {
                     phase_set(&pstr, "wait");
                     let _g = match tokio::time::timeout(
-                        std::time::Duration::from_secs(120),
+                        std::time::Duration::from_secs(1500),
                         sem.clone().acquire_owned(),
                     )
                     .await
@@ -6282,7 +6300,7 @@ async fn library_scan_inner(store: Store, req: ScanReq) -> Response {
                             // the next scan re-probes it; the size-0 gate
                             // in pass 1 keeps it out of the queue meanwhile.
                             eprintln!(
-                                "[scan] probe semaphore starved >120s — deferring to next scan: {pstr}"
+                                "[scan] probe semaphore starved >1500s — deferring to next scan: {pstr}"
                             );
                             let mut e = LibraryEntry {
                                 path: rel.to_string_lossy().to_string(),
@@ -6362,15 +6380,28 @@ async fn library_scan_inner(store: Store, req: ScanReq) -> Response {
     }
     eprintln!("[scan] spawned {} probe tasks — collecting", handles.len());
     let mut entries: Vec<LibraryEntry> = Vec::with_capacity(plan.len());
+    // A wedged probe task (uninterruptible stat/ffprobe I/O, or a permit held
+    // by a stuck task) must not block the whole scan forever: the scan holds
+    // SCAN_LOCK, so a wedged collect blocks every later scan including the
+    // auto-rescan tick. Bound each task like the health collect does; on
+    // timeout abandon it (it keeps running detached) and preserve the previous
+    // entry so the file survives for the next scan.
+    const PROBE_TASK_TIMEOUT_SECS: u64 = 1800;
+    let mut probe_abandoned = 0usize;
     for (idx, h) in handles.into_iter().enumerate() {
-        match h.await {
-            Ok(Some(e)) => {
+        let task_res = tokio::time::timeout(
+            std::time::Duration::from_secs(PROBE_TASK_TIMEOUT_SECS),
+            h,
+        )
+        .await;
+        match task_res {
+            Ok(Ok(Some(e))) => {
                 // (scanned is incremented in commit_indexed_entry — counting
                 // it here too made the progress bar overshoot the total.)
                 entries.push(e);
             }
-            Ok(None) => {}
-            Err(je) => {
+            Ok(Ok(None)) => {}
+            Ok(Err(je)) => {
                 // A dead probe task would otherwise drop its file from the
                 // final catalog vector — and the final set_library()
                 // erases whatever is not in the vector. Preserve the
@@ -6391,7 +6422,36 @@ async fn library_scan_inner(store: Store, req: ScanReq) -> Response {
                     entries.push(old);
                 }
             }
+            Err(_) => {
+                // Timed out: abandon the wait (the task keeps running detached)
+                // and preserve the previous entry so the file is not erased
+                // from the catalog — it is re-probed on the next scan.
+                probe_abandoned += 1;
+                eprintln!(
+                    "[scan] probe task exceeded {}s — abandoned so the scan can finish",
+                    PROBE_TASK_TIMEOUT_SECS
+                );
+                let (fid, _rp, rel) = &plan[idx];
+                let key = match fid {
+                    Some(f) => format!("{f}/{}", rel.to_string_lossy()),
+                    None => rel.to_string_lossy().to_string(),
+                };
+                if let Some(old) = store
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .library
+                    .get(&key)
+                    .cloned()
+                {
+                    entries.push(old);
+                }
+            }
         }
+    }
+    if probe_abandoned > 0 {
+        eprintln!(
+            "[scan] probe collect finished with {probe_abandoned} abandoned (wedged) task(s)"
+        );
     }
 
     // Carry-forward (read-only): a rescan must not reset files already

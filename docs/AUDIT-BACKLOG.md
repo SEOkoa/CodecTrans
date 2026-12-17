@@ -251,4 +251,48 @@ node = `CodecTrans-node/src/main.rs`.
     container to clear the stale scan/lock; (b) restored entries may land
     status=skipped (auto-skip trap, references/api.md) rather than re-queuing
     for transcode. **(code fixed, deployed, bulk restore done; rescan
-    re-registration to confirm)**
+    re-registration to confirm)**29. **Probe-collect timeout guard + probe-acquire timeout 120s→1500s — the big
+    re-registration scan no longer wedges or starves** (HIGH, code-fixed,
+    deployed) — the full rescan (13,191 files) had two structural stalls in the
+    probe phase: (a) the probe-collect loop `for h in handles { h.await }` had
+    NO timeout, so one wedged probe task (an NFS stat that never returns)
+    blocked the entire scan forever — the health-collect loop already carried
+    this guard (item 28c, SCAN_TASK_TIMEOUT_SECS) but the probe loop did not;
+    (b) the probe semaphore acquire timed out at 120s, so a probe waiting >120s
+    for a slot was deferred to the next scan (3,992 deferrals observed on the
+    wedged run). Fixes: (a) wrap each probe handle in
+    `tokio::time::timeout(PROBE_TASK_TIMEOUT_SECS = 1800, h)` with an
+    `abandoned` counter and a "collect finished with N abandoned" log, mirroring
+    the health guard — a wedged probe is abandoned at 1800s (its previous entry
+    is kept so the next scan re-probes it) and can never stall the collect;
+    (b) raise the probe acquire timeout 120s→1500s (and the defer message) so a
+    queued probe waits up to 25min for a slot instead of deferring. The collect
+    guard (1800s) is deliberately > the acquire timeout (1500s): the guard is
+    the backstop, not the normal path. Deployed 2026-12-17 — server binary md5
+    2bde88f2… (delta image f37516153ae8, container healthy). Verification: the
+    previously-wedged full rescan now COMPLETES — a cold scan ran 44m08s to
+    `scanned=total=13191, phase=logic` and a warm rescan completed in 38s, with
+    no new deferrals. **(code fixed, deployed; the 1800s guard has not yet been
+    observed firing — no wedge in the verified scans)**
+30. **Scan handler detached into tokio::spawn — a client disconnect no longer
+    kills the scan** (HIGH, code-fixed, deployed, verified) — root cause of the
+    "scan freezes at phase=index" zombie. `library_scan` awaited
+    `library_scan_inner` INLINE, so when the HTTP client disconnected (hyper
+    drops the handler future — e.g. `curl --max-time 8`, or a browser navigating
+    away) the in-flight scan died mid-collect, leaving SCAN_STATE frozen at
+    `active=true / phase=index`. The autoScan wrapper skips while `active`, so
+    the zombie blocked EVERY later auto-scan until a container restart. This —
+    not a stuck probe — was the real freeze: the probe tasks kept committing
+    (`scanned=13191`) while the handler lay dead, and the wedge-watch went quiet
+    precisely because all probe phases had drained. Fix: `library_scan` now does
+    `tokio::spawn(library_scan_inner(store, req))` and awaits the JoinHandle —
+    the scan runs as a detached task that survives the handler being dropped; a
+    still-connected client gets the full JSON result, a dropped one can poll
+    GET /api/library/scan/progress. A JoinError (task panic) returns HTTP 500.
+    Deployed 2026-12-17 — server binary md5 8e4875fe… (delta image cc79f3c55a29,
+    container healthy, in-container md5 verified). VERIFIED LIVE: POST with
+    `curl --max-time 8` (client drops at 8.3s, mid-scan) → the detached scan
+    kept running (`active=true phase=index scanned=13164/13191` at t+16s) and
+    FINISHED in the background (`active=false phase=logic scanned=13191/13191`
+    at t+24s) — the zombie is gone. **(code fixed, deployed, disconnect test
+    passed)**
