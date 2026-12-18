@@ -313,5 +313,6 @@ node = `CodecTrans-node/src/main.rs`.
     node/local asymmetry per the "a timeout must never quarantine" rule.
     Deployed 2026-12-18 — server binary md5 06bc4c71… (delta image
     a73e3abeb5de, container healthy, in-container md5 verified, rollback tag
-    backup-healthto-20261218). **(code fixed, deployed; video_2023
-    re-quarantine watch pending — its health check is running on the Mac node)**
+    backup-healthto-20261218). **(code fixed, deployed + verified — video_2023
+    double-timed-out on both health windows, resolved healthy -> `done`, NOT
+    re-quarantined; the "unverifiable (double-timeout)" log fired as designed)**
