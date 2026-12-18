@@ -296,3 +296,22 @@ node = `CodecTrans-node/src/main.rs`.
     FINISHED in the background (`active=false phase=logic scanned=13191/13191`
     at t+24s) — the zombie is gone. **(code fixed, deployed, disconnect test
     passed)**
+31. **Health double-timeout reclassified unverifiable -> healthy — a loaded
+    source is no longer false-quarantined** (HIGH, code-fixed, deployed) — the
+    server's local `decode_window_ok` health path returned `false` when BOTH
+    the first window decode (timeout_s = window*8, clamped 30-900s) AND its
+    single retry (timeout_s*3) timed out, yielding `verdict = Some(false)` ->
+    `FailToFolder` -> "source health check failed" -> the source moved to
+    failures. But a double-timeout is STARVATION (a busy node or a slow NFS
+    source), not corruption: the verdict map already treats None/unverifiable
+    as healthy, the node path uses `hd.unwrap_or(true)`, and real corruption is
+    caught by the exit-code non-zero fast-fail in the Ok arm. That asymmetry
+    (node path healthy vs local path quarantined) is what re-quarantined
+    video_2023-06-06_20-01-33.mp4 about 5h after its bulk restore on
+    2026-12-17. Fix: the double-timeout `_ =>` arm now logs "unverifiable
+    (double-timeout), treating as healthy" and returns `true`, closing the
+    node/local asymmetry per the "a timeout must never quarantine" rule.
+    Deployed 2026-12-18 — server binary md5 06bc4c71… (delta image
+    a73e3abeb5de, container healthy, in-container md5 verified, rollback tag
+    backup-healthto-20261218). **(code fixed, deployed; video_2023
+    re-quarantine watch pending — its health check is running on the Mac node)**

@@ -2707,10 +2707,18 @@ async fn decode_window_ok(path: &str, seek: f64, len: f64, timeout_s: u64, full_
             ok
         }
         _ => {
+            // Double-timeout is NOT corruption — the decode was starved (node
+            // or server under load, slow NFS source), not failed. Returning
+            // false here false-quarantined healthy heavy sources: e.g.
+            // video_2023-06-06_20-01-33.mp4, a 15s h264 window that burned
+            // 120s+360s under scan load, then "source marked broken". The graph
+            // treats an unverifiable verdict as healthy anyway, and a genuinely
+            // corrupt file fails fast with exit != 0 (the Ok arms above), so
+            // treat a double-timeout as healthy and let the file queue/encode.
             eprintln!(
-                "[CodecTrans] health decode RETRY TIMEOUT({retry_s}s) window({seek:.3}+{len:.3}) of {path} — source marked broken",
+                "[CodecTrans] health decode RETRY TIMEOUT({retry_s}s) window({seek:.3}+{len:.3}) of {path} — unverifiable (double-timeout), treating as healthy",
             );
-            false
+            true
         }
     }
 }
